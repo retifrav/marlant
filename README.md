@@ -34,7 +34,7 @@
     + SubRip format validation and additional checks
         * text lines length
         * titles duration
-        * unclosed HTML tags
+        * unclosed, unexpected or incorrectly nested HTML tags
         * etc
     + titles management
         * renumbering titles ordinals
