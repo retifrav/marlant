@@ -1,7 +1,6 @@
 import sublime
 import sublime_plugin
 
-from collections import Counter
 import re
 import typing
 
@@ -27,27 +26,17 @@ def failedValidation(
     sublime.error_message(errorMsg)
 
 
-def checkForUnmatchedHtmlTags(
-    openHtmlTags: typing.List[str],
-    closeHtmlTags: typing.List[str]
-) -> typing.Tuple[typing.List[str], typing.List[str]]:
-    unmatchedOpenTags: typing.List[str] = []
-    unmatchedCloseTags: typing.List[str] = []
-    # print(f"Collected open tags: {openHtmlTags}")
-    # print(f"Collected closing tags: {closeHtmlTags}")
-    if len(openHtmlTags) > 0:
-        unmatchedOpenTags = list(
-            Counter(openHtmlTags) - Counter(closeHtmlTags)
-        )
-        # if len(unmatchedOpenTags.keys()) > 0:
-        #     print(f"Unmatched open tags: {','.join(unmatchedOpenTags.keys())}")
-    if len(closeHtmlTags) > 0:
-        unmatchedCloseTags = list(
-            Counter(closeHtmlTags) - Counter(openHtmlTags)
-        )
-        # if len(unmatchedCloseTags.keys()) > 0:
-        #     print(f"Unmatched close tags: {','.join(unmatchedCloseTags.keys())}")
-    return (unmatchedOpenTags, unmatchedCloseTags)
+def reportUnclosedHtmlTags(
+    view: sublime.View,
+    lineNumber: int,
+    openHtmlTags: typing.List[str]
+) -> None:
+    tags = ", ".join(f"<{tag}>" for tag in openHtmlTags)
+    failedValidation(
+        view,
+        lineNumber,
+        f"{validationError} this title has unmatched open HTML tags: {tags}."
+    )
 
 
 # some more about SubRip validation: https://ale5000.altervista.org/subtitles.htm
@@ -98,7 +87,8 @@ class MarlantValidateAllTitlesCommand(sublime_plugin.WindowCommand):
         try:
             if not isinstance(htmlTagsToWatchFor, list):
                 raise TypeError("Tags need to be a list of strings")
-            htmlTagsToWatchForJoined = "|".join(htmlTagsToWatchFor)
+            # An empty watch list must not match anything.
+            htmlTagsToWatchForJoined = "|".join(htmlTagsToWatchFor) or r"(?!)"
         except TypeError as ex:
             print(f"MarLant | ERROR | Wrong tags format: {ex}")
             sublime.error_message(
@@ -110,15 +100,11 @@ class MarlantValidateAllTitlesCommand(sublime_plugin.WindowCommand):
             )
             return
 
-        # this regular expression is very naive, as it will also find
-        # <underestimated>, <incredibly>, <beautiful>, <fontange> tags,
-        # not just <u>, <i>, <b>, <font>
-        regexHTMLtagOpen: typing.Final[typing.Pattern] = re.compile(
-            f"(<({htmlTagsToWatchForJoined})[^>]*>)"
-        )
-        # this one is quite okay though
-        regexHTMLtagClose: typing.Final[typing.Pattern] = re.compile(
-            f"(<\\/({htmlTagsToWatchForJoined})>)"
+        # Match both kinds of tags in reading order. Only opening tags
+        # can have attributes, e.g. <font color="green">.
+        regexHtmlTag: typing.Final[typing.Pattern] = re.compile(
+            rf"</(?P<close>{htmlTagsToWatchForJoined})>"
+            rf"|<(?P<open>{htmlTagsToWatchForJoined})(?:\s[^>]*)?>"
         )
 
         bufferLinesRegions: typing.List[sublime.Region] = (
@@ -163,7 +149,6 @@ class MarlantValidateAllTitlesCommand(sublime_plugin.WindowCommand):
         crntTitleCnt: int = 0
         previousTitleTimeEnd: int = 0
         openHtmlTags: typing.List[str] = []
-        closeHtmlTags: typing.List[str] = []
         for index, region in enumerate(bufferLinesRegions):
             line = activeView.substr(region)
             if not line:
@@ -189,35 +174,10 @@ class MarlantValidateAllTitlesCommand(sublime_plugin.WindowCommand):
                         )
                         return
                     else:  # new title starts
-                        # check if there are problems with HTML tags collected
-                        # in the previous title
-                        uot, uct = checkForUnmatchedHtmlTags(openHtmlTags, closeHtmlTags)
-                        if len(uot) > 0:
-                            failedValidation(
-                                activeView,
-                                index - 1,
-                                " ".join((
-                                    f"{validationError} this title has",
-                                    "unmatched open HTML tags:",
-                                    f"{', '.join(uot)}."
-                                ))
-                            )
-                            return
-                        if len(uct) > 0:
-                            failedValidation(
-                                activeView,
-                                index - 1,
-                                " ".join((
-                                    f"{validationError} this title has",
-                                    "unmatched closing HTML tags:",
-                                    f"{', '.join(uct)}."
-                                ))
-                            )
+                        if openHtmlTags:
+                            reportUnclosedHtmlTags(activeView, index - 1, openHtmlTags)
                             return
 
-                        # reset everything
-                        openHtmlTags = []
-                        closeHtmlTags = []
                         crntTitleStrNumber = 0
                         hadEmptyLine = True
                         continue
@@ -383,20 +343,33 @@ class MarlantValidateAllTitlesCommand(sublime_plugin.WindowCommand):
 
             # --- title text lines
 
-            # possible HTML tags
+            # A tag can span lines within a title. Close the innermost one first.
             thisLineTagsLength = 0
-            openTagsMatches = regexHTMLtagOpen.findall(line)
-            closeTagsMatches = regexHTMLtagClose.findall(line)
-            if len(openTagsMatches) > 0:
-                for m in openTagsMatches:
-                    thisLineTagsLength += len(m[0])
-                    openHtmlTags.append(f"<{m[1]}>")
-                    # print(f"Found open tag: {m[1]}, full length: {len(m[0])}")
-            if len(closeTagsMatches) > 0:
-                for m in closeTagsMatches:
-                    thisLineTagsLength += len(m[0])
-                    closeHtmlTags.append(f"<{m[1]}>")
-                    # print(f"Found closing tag: {m[1]}, full length: {len(m[0])}")
+            for match in regexHtmlTag.finditer(line):
+                thisLineTagsLength += len(match.group())
+                if match["open"]:
+                    openHtmlTags.append(match["open"])
+                    continue
+
+                closingTag = match["close"]
+                if not openHtmlTags:
+                    failedValidation(
+                        activeView,
+                        index,
+                        f"{validationError} unexpected closing HTML tag </{closingTag}>."
+                    )
+                    return
+                if closingTag != openHtmlTags[-1]:
+                    failedValidation(
+                        activeView,
+                        index,
+                        " ".join((
+                            f"{validationError} expected </{openHtmlTags[-1]}>",
+                            f"before </{closingTag}>."
+                        ))
+                    )
+                    return
+                openHtmlTags.pop()
 
             if crntTitleStrNumber > 2 + maxTitleLines:
                 failedValidation(
@@ -445,30 +418,8 @@ class MarlantValidateAllTitlesCommand(sublime_plugin.WindowCommand):
             )
             return
 
-        # check if there are problems with HTML tags collected
-        # in the last title. Sadly, this needs to be done here too,
-        # as doing that only at the new title beginning will miss
-        # the last title
-        uot, uct = checkForUnmatchedHtmlTags(openHtmlTags, closeHtmlTags)
-        if len(uot) > 0:
-            failedValidation(
-                activeView,
-                len(bufferLinesRegions) - 1,
-                " ".join((
-                    f"{validationError} last title has",
-                    f"unmatched open HTML tags: {', '.join(uot)}."
-                ))
-            )
-            return
-        if len(uct) > 0:
-            failedValidation(
-                activeView,
-                len(bufferLinesRegions) - 1,
-                " ".join((
-                    f"{validationError} last title has",
-                    f"unmatched closing HTML tags: {', '.join(uct)}."
-                ))
-            )
+        if openHtmlTags:
+            reportUnclosedHtmlTags(activeView, len(bufferLinesRegions) - 1, openHtmlTags)
             return
 
         activeView.set_status(validationStatusKey, "SubRip: OK")
